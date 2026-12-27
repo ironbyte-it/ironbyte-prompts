@@ -1,0 +1,26 @@
+# Operating System
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment & Secrets (never commit credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Temporary & Build Artifacts
+*.log
+tmp/
+temp/
+__pycache__/
+*.pyc
+node_modules/

@@ -1,0 +1,164 @@
+name: Markdown Validation
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  validate-markdown:
+    name: Validate Markdown & Prompt Standards
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Markdown and prompt schema checks
+        run: |
+          python3 - <<'EOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          ROOT = Path(".").resolve()
+          REQUIRED_PROMPT_SECTIONS = [
+              "## Metadata",
+              "## Objective",
+              "## When to use",
+              "## Required context",
+              "## Instructions",
+              "## Expected output",
+              "## Validation checklist",
+              "## Limitations",
+              "## How to use",
+          ]
+          REQUIRED_METADATA_FIELDS = [
+              "ID:",
+              "Category:",
+              "Difficulty:",
+              "Version:",
+              "Compatible AI tools:",
+              "Last updated:",
+          ]
+
+          errors = []
+          md_files = sorted(
+              p for p in ROOT.rglob("*.md")
+              if ".git" not in p.parts
+          )
+
+          if not md_files:
+              print("ERROR: No Markdown files found.")
+              sys.exit(1)
+
+          link_pattern = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+          def strip_code_blocks(text: str):
+              lines = text.splitlines()
+              kept = []
+              in_fence = False
+              fence_char = None
+              fence_len = 0
+              for idx, line in enumerate(lines, start=1):
+                  stripped = line.lstrip()
+                  m = re.match(r"^(`{3,}|~{3,})", stripped)
+                  if m:
+                      marker = m.group(1)
+                      if not in_fence:
+                          in_fence = True
+                          fence_char = marker[0]
+                          fence_len = len(marker)
+                          continue
+                      elif marker[0] == fence_char and len(marker) >= fence_len and stripped[len(marker):].strip() == "":
+                          in_fence = False
+                          fence_char = None
+                          fence_len = 0
+                          continue
+                  if not in_fence:
+                      kept.append((idx, line))
+              return kept, in_fence
+
+          for path in md_files:
+              rel = path.relative_to(ROOT).as_posix()
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except Exception as exc:
+                  errors.append(f"{rel}: failed to read as UTF-8 ({exc})")
+                  continue
+
+              if not content.strip():
+                  errors.append(f"{rel}: file is empty")
+                  continue
+
+              non_code_lines, unclosed_fence = strip_code_blocks(content)
+              if unclosed_fence:
+                  errors.append(f"{rel}: unclosed fenced code block")
+
+              non_code_text = "\n".join(line for _, line in non_code_lines)
+
+              # Skip H1 requirement only for GitHub issue/PR templates that use YAML frontmatter or summary headers
+              is_github_template = rel.startswith(".github/")
+              if not is_github_template and not any(line.startswith("# ") for _, line in non_code_lines):
+                  errors.append(f"{rel}: missing top-level '# ' title")
+
+              # Check relative Markdown links outside fenced code blocks
+              for line_no, line in non_code_lines:
+                  # Ignore inline code spans when scanning for links
+                  cleaned_line = re.sub(r"`[^`]*`", "", line)
+                  for match in link_pattern.finditer(cleaned_line):
+                      target = match.group(1).strip()
+                      if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      target_path = target.split("#", 1)[0].strip()
+                      if not target_path:
+                          continue
+                      resolved = (path.parent / target_path).resolve()
+                      try:
+                          resolved.relative_to(ROOT)
+                      except ValueError:
+                          errors.append(f"{rel}:{line_no}: link escapes repository root -> {target}")
+                          continue
+                      if not resolved.exists():
+                          errors.append(f"{rel}:{line_no}: broken relative link -> {target}")
+
+              # Enforce strict prompt standard on all files under prompts/
+              if rel.startswith("prompts/"):
+                  for section in REQUIRED_PROMPT_SECTIONS:
+                      if f"\n{section}\n" not in f"\n{non_code_text}\n":
+                          errors.append(f"{rel}: missing required section '{section}'")
+
+                  for field in REQUIRED_METADATA_FIELDS:
+                      if field not in non_code_text:
+                          errors.append(f"{rel}: missing metadata field '{field}'")
+
+                  # Ensure Instructions section is non-empty and substantial
+                  inst_match = re.search(
+                      r"^## Instructions\s*\n(.*?)(?=^## |\Z)",
+                      non_code_text,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  # Check raw content between ## Instructions and ## Expected output so code blocks count
+                  raw_inst = re.search(
+                      r"^## Instructions\s*\n(.*?)(?=^## Expected output|\Z)",
+                      content,
+                      flags=re.MULTILINE | re.DOTALL,
+                  )
+                  if not raw_inst or len(raw_inst.group(1).strip()) < 100:
+                      errors.append(f"{rel}: '## Instructions' section is missing or too short (<100 chars)")
+
+          if errors:
+              print("Markdown validation failed:")
+              for err in errors:
+                  print(f" - {err}")
+              sys.exit(1)
+
+          print(f"Validation passed: checked {len(md_files)} Markdown files with 0 errors.")
+          EOF
